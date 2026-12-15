@@ -516,12 +516,8 @@ static void priv_free_irq(unsigned int irq, void *dev_id)
  */
 void t41_kfree_44(const void *p)
 {
-	if (!t41_alloc_untrack(p))
-		return;
-	if (is_vmalloc_addr(p))
-		vfree(p);
-	else
-		kfree(p);
+	if (t41_alloc_untrack(p))
+		t41_free(p);
 }
 
 static void priv_kfree(void *p)
@@ -1820,18 +1816,12 @@ int private_kthread_stop(struct task_struct *k) { return kthread_stop(k); }
 
 void *private_vmalloc(unsigned long size)
 {
-	if (!size)
-		return NULL;
-	return t41_alloc_track_ext(size >= PAGE_SIZE ? vmalloc(size) : kmalloc(size, GFP_KERNEL));
+	return t41_vmalloc(size);
 }
 void private_vfree(const void *addr)
 {
-	if (!t41_alloc_untrack(addr))
-		return;
-	if (is_vmalloc_addr(addr))
-		vfree(addr);
-	else
-		kfree(addr);
+	if (t41_alloc_untrack(addr))
+		t41_free(addr);
 }
 void *private_kmalloc(size_t s, gfp_t gfp) { return t41_priv_kmalloc(s, gfp); }
 void private_kfree(void *p) { t41_kfree_44(p); }

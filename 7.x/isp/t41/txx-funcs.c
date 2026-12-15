@@ -21,6 +21,9 @@
 #include <linux/pfn.h>
 #include <linux/mm.h>
 #include <linux/vmalloc.h>
+#include <linux/preempt.h>
+#include <linux/workqueue.h>
+#include <linux/llist.h>
 #include <linux/dma-mapping.h>
 #include <linux/timekeeping.h>
 #include <linux/device.h>
@@ -110,11 +113,64 @@ bool t41_alloc_untrack(const void *p)
 	return false;
 }
 
+/*
+ * The firmware allocates and frees with a spinlock held and interrupts off:
+ * ispcore_frame_channel_streamon() calls tisp_channel_main_start() under its
+ * lock, and tisp_msca_normalized() below that takes a table with vmalloc()
+ * and gives it back with vfree(). 4.4.94 let that pass as long as the
+ * allocator did not have to wait for memory. In such a context the request
+ * must not wait, vmalloc() cannot be used at all, and a vmalloc area is freed
+ * later from a work item.
+ */
+static bool t41_cannot_sleep(void)
+{
+	return in_atomic() || irqs_disabled();
+}
+
+static gfp_t t41_gfp_here(gfp_t gfp)
+{
+	if (t41_cannot_sleep())
+		return GFP_ATOMIC | (gfp & (__GFP_ZERO | __GFP_NOWARN));
+	return gfp;
+}
+
+static LLIST_HEAD(t41_vfree_later);
+
+static void t41_vfree_work_fn(struct work_struct *work)
+{
+	struct llist_node *n, *next;
+
+	llist_for_each_safe(n, next, llist_del_all(&t41_vfree_later))
+		vfree(n);
+}
+static DECLARE_WORK(t41_vfree_work, t41_vfree_work_fn);
+
+/* free what t41_alloc_untrack() let through */
+void t41_free(const void *p)
+{
+	if (!is_vmalloc_addr(p))
+		kfree(p);
+	else if (!t41_cannot_sleep())
+		vfree(p);
+	else if (llist_add((struct llist_node *)p, &t41_vfree_later))
+		schedule_work(&t41_vfree_work);
+}
+
+void *t41_vmalloc(unsigned long size)
+{
+	if (!size)
+		return NULL;
+	if (t41_cannot_sleep())
+		return t41_alloc_track(kmalloc(size, GFP_ATOMIC));
+	return t41_alloc_track(size >= PAGE_SIZE ? vmalloc(size) : kmalloc(size, GFP_KERNEL));
+}
+
 void t41_alloc_free_all(void)
 {
 	unsigned long idx;
 	void *p;
 
+	flush_work(&t41_vfree_work);
 	xa_for_each(&t41_allocs, idx, p) {
 		if (is_vmalloc_addr(p))
 			vfree(p);
@@ -126,7 +182,7 @@ void t41_alloc_free_all(void)
 
 void *t41_priv_kmalloc(size_t s, gfp_t gfp)
 {
-	void *addr = t41_alloc_track(kmalloc(s, t41_gfp_from_44(gfp)));
+	void *addr = t41_alloc_track(kmalloc(s, t41_gfp_here(t41_gfp_from_44(gfp))));
 
 	if (!addr)
 		pr_err("%s: kmalloc(%zu) failed\n", __func__, s);
@@ -149,7 +205,7 @@ void *t41_kmalloc_caches[14] = {
 
 void *t41_kmem_cache_alloc_44(void *cache, gfp_t gfp)
 {
-	return t41_alloc_track(kmalloc((unsigned long)cache, t41_gfp_from_44(gfp)));
+	return t41_alloc_track(kmalloc((unsigned long)cache, t41_gfp_here(t41_gfp_from_44(gfp))));
 }
 
 /* targets of the objcopy --redefine-sym rewrites in the Kbuild */
@@ -459,8 +515,3 @@ u32 t41___div64_32(u64 *n, u32 base)
  * mips_io_port_base, which 4.4's MIPS kept at KSEG1; 7.x leaves it 0.
  */
 unsigned long t41_mips_io_port_base = 0xa0000000;
-
-void *t41_alloc_track_ext(void *p)
-{
-	return t41_alloc_track(p);
-}

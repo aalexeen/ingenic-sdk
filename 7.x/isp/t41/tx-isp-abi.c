@@ -27,6 +27,9 @@
 #include <linux/slab.h>
 #include <linux/xarray.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
+#include <linux/bitmap.h>
+#include <linux/gpio/consumer.h>
 #include <linux/string.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
@@ -1043,6 +1046,63 @@ static void priv_i2c_unregister_device(struct i2c_client *client)
 
 /* ---- gpio: 3.10's PA..PD numbering is the pinctrl-ingenic bank * 32 ---------- */
 
+/*
+ * isp_vic_interrupt_service_routine() switches the pins of
+ * TX_ISP_EVENT_SET_GPIO_STATE at the start of a frame, in the hard
+ * interrupt, with gpio_direction_output(). 4.4.94's Ingenic gpio code did
+ * that under a spinlock; on 7.x it goes through
+ * pinctrl_gpio_direction_output(), which takes mutexes. A pin the adapter
+ * has already made an output only needs its level set there, and that does
+ * not sleep; any other pin is switched from a work item.
+ */
+#define T41_GPIO_MAX	256
+#define T41_GPIO_LATER	16
+
+static DECLARE_BITMAP(t41_gpio_out, T41_GPIO_MAX);
+static struct {
+	u16 gpio;
+	u8 value;
+} t41_gpio_later[T41_GPIO_LATER];
+static unsigned int t41_gpio_later_n;
+static DEFINE_SPINLOCK(t41_gpio_later_lock);
+
+static int t41_gpio_output(unsigned gpio, int value)
+{
+	int ret = gpio_direction_output(gpio, value);
+
+	if (!ret && gpio < T41_GPIO_MAX)
+		set_bit(gpio, t41_gpio_out);
+	return ret;
+}
+
+static void t41_gpio_work_fn(struct work_struct *work)
+{
+	unsigned long flags;
+	unsigned gpio;
+	int value;
+
+	for (;;) {
+		spin_lock_irqsave(&t41_gpio_later_lock, flags);
+		if (!t41_gpio_later_n) {
+			spin_unlock_irqrestore(&t41_gpio_later_lock, flags);
+			return;
+		}
+		gpio = t41_gpio_later[0].gpio;
+		value = t41_gpio_later[0].value;
+		spin_unlock_irqrestore(&t41_gpio_later_lock, flags);
+
+		/* still at the head of the list: a switch that comes now waits behind it */
+		t41_gpio_output(gpio, value);
+
+		spin_lock_irqsave(&t41_gpio_later_lock, flags);
+		t41_gpio_later_n--;
+		memmove(&t41_gpio_later[0], &t41_gpio_later[1],
+			t41_gpio_later_n * sizeof(t41_gpio_later[0]));
+		spin_unlock_irqrestore(&t41_gpio_later_lock, flags);
+	}
+}
+static DECLARE_WORK(t41_gpio_work, t41_gpio_work_fn);
+
 static int priv_gpio_request(unsigned gpio, const char *label)
 {
 	return gpio_request(gpio, label);
@@ -1050,16 +1110,46 @@ static int priv_gpio_request(unsigned gpio, const char *label)
 
 static void priv_gpio_free(unsigned gpio)
 {
+	if (gpio < T41_GPIO_MAX)
+		clear_bit(gpio, t41_gpio_out);
 	gpio_free(gpio);
 }
 
 static int priv_gpio_direction_output(unsigned gpio, int value)
 {
-	return gpio_direction_output(gpio, value);
+	unsigned long flags;
+	bool queued = false;
+	int ret;
+
+	if (!in_atomic() && !irqs_disabled())
+		return t41_gpio_output(gpio, value);
+
+	spin_lock_irqsave(&t41_gpio_later_lock, flags);
+	/* behind a switch of the same pin that is still waiting, or the order is lost */
+	if (t41_gpio_later_n || gpio >= T41_GPIO_MAX || !test_bit(gpio, t41_gpio_out)) {
+		if (t41_gpio_later_n < T41_GPIO_LATER && gpio <= U16_MAX) {
+			t41_gpio_later[t41_gpio_later_n].gpio = gpio;
+			t41_gpio_later[t41_gpio_later_n].value = !!value;
+			t41_gpio_later_n++;
+			queued = true;
+		}
+		spin_unlock_irqrestore(&t41_gpio_later_lock, flags);
+		if (!queued) {
+			pr_warn_once("t41-isp: gpio %u could not be switched in atomic context\n", gpio);
+			return -EBUSY;
+		}
+		schedule_work(&t41_gpio_work);
+		return 0;
+	}
+	ret = gpiod_set_raw_value(gpio_to_desc(gpio), value);
+	spin_unlock_irqrestore(&t41_gpio_later_lock, flags);
+	return ret;
 }
 
 static int priv_gpio_direction_input(unsigned gpio)
 {
+	if (gpio < T41_GPIO_MAX)
+		clear_bit(gpio, t41_gpio_out);
 	return gpio_direction_input(gpio);
 }
 
@@ -1962,6 +2052,7 @@ void tx_isp_abi_exit(void)
 	int i;
 
 	t41_irq_track_free_all();
+	cancel_work_sync(&t41_gpio_work);
 	t41_alloc_free_all();
 	{
 		unsigned long idx;

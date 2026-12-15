@@ -1443,12 +1443,100 @@ static void t41_irq_track_free_all(void)
 	}
 }
 
+/*
+ * The scaler keeps a FIFO of the buffers it has finished for each channel.
+ * On a frame-done interrupt the firmware reads channel 1 until the FIFO is
+ * empty and reports the last address, but takes exactly one address for
+ * channels 0 and 2. When two frames of such a channel finish before one pass
+ * of the interrupt routine, one address stays in the FIFO for good: every
+ * pass then reports the frame before the last one, the buffer of the last
+ * frame comes back to the scaler too late for the next frame, and with the
+ * two buffers libimp gives a channel it runs at half the sensor rate until
+ * the stream is restarted.
+ *
+ * Do for channels 0 and 2 what the firmware does for channel 1 and leave
+ * only the newest address before its routine runs. frame_chan_event()
+ * completes the buffers queued ahead of the reported one, so no frame is
+ * dropped. Bits 11:8 of the status word count the finished buffers, bits
+ * 19:16 and 15:12 are the write and read positions of the five entry FIFO
+ * and bit 0 is set when it is empty; a word that does not fit this is left
+ * alone.
+ */
+#define T41_MSCA_DONE_STAT(ch)	(0xf017c + ((ch) << 8))
+#define T41_MSCA_DONE_EMPTY	1
+#define T41_MSCA_DONE_DEPTH	5
+#define T41_SD_BASE_OFF		232
+#define T41_IRQDEV_OFF		132	/* isp_irq_handle(): sd = dev - 132 */
+
+extern void *ispcore_sd;
+extern int direct_mode;
+extern unsigned int system_reg_read(unsigned int reg);
+extern void tisp_msca_addr_fifo_read(unsigned int chan, unsigned int *y, unsigned int *uv);
+
+static bool msca_fifo_fix = true;
+module_param(msca_fifo_fix, bool, 0644);
+MODULE_PARM_DESC(msca_fifo_fix, "drop all but the newest finished buffer of scaler channels 0 and 2");
+static unsigned int msca_fifo_drained[3];
+module_param_array(msca_fifo_drained, uint, NULL, 0444);
+MODULE_PARM_DESC(msca_fifo_drained, "addresses dropped from the done FIFO, per scaler channel");
+static unsigned int msca_fifo_seen[4];
+module_param_array(msca_fifo_seen, uint, NULL, 0444);
+MODULE_PARM_DESC(msca_fifo_seen, "interrupts that found 0, 1, 2, 3 or more finished buffers on channel 0");
+static unsigned int msca_fifo_mismatch;
+module_param(msca_fifo_mismatch, uint, 0444);
+MODULE_PARM_DESC(msca_fifo_mismatch, "status words that were not understood");
+
+static irq_handler_t t41_isp_core_handler;
+
+/* finished buffers in the FIFO, 0 when the status word is not understood */
+static unsigned int t41_msca_done_cnt(unsigned int stat)
+{
+	unsigned int cnt = (stat >> 8) & 0xf;
+	unsigned int wr = (stat >> 16) & 0xf, rd = (stat >> 12) & 0xf;
+
+	if (cnt > T41_MSCA_DONE_DEPTH || wr >= T41_MSCA_DONE_DEPTH ||
+	    rd >= T41_MSCA_DONE_DEPTH ||
+	    cnt % T41_MSCA_DONE_DEPTH != (wr + T41_MSCA_DONE_DEPTH - rd) % T41_MSCA_DONE_DEPTH ||
+	    (cnt == 0) != (stat & T41_MSCA_DONE_EMPTY)) {
+		msca_fifo_mismatch++;
+		return 0;
+	}
+	return cnt;
+}
+
+static irqreturn_t t41_isp_core_irq(int irq, void *dev)
+{
+	static const unsigned char chans[] = { 0, 2 };
+	void *sd = (char *)dev - T41_IRQDEV_OFF;
+	unsigned int cnt, y, uv;
+	int i, n;
+
+	if (sd == ispcore_sd && *(void **)((char *)sd + T41_SD_BASE_OFF) && !direct_mode) {
+		for (i = 0; i < ARRAY_SIZE(chans); i++) {
+			cnt = t41_msca_done_cnt(system_reg_read(T41_MSCA_DONE_STAT(chans[i])));
+			if (!chans[i])
+				msca_fifo_seen[min(cnt, 3U)]++;
+			for (n = 0; READ_ONCE(msca_fifo_fix) && cnt > 1 &&
+				    n < T41_MSCA_DONE_DEPTH - 1; n++) {
+				tisp_msca_addr_fifo_read(chans[i], &y, &uv);
+				msca_fifo_drained[chans[i]]++;
+				cnt = t41_msca_done_cnt(system_reg_read(T41_MSCA_DONE_STAT(chans[i])));
+			}
+		}
+	}
+	return t41_isp_core_handler(irq, dev);
+}
+
 int private_request_threaded_irq(unsigned int irq, irq_handler_t handler,
 				 irq_handler_t thread_fn, unsigned long flags,
 				 const char *name, void *dev)
 {
 	int ret;
 
+	if (handler && name && !strcmp(name, "isp-m0")) {
+		t41_isp_core_handler = handler;
+		handler = t41_isp_core_irq;
+	}
 	t41_irq_quiet_add(irq);
 	ret = request_threaded_irq(irq, handler, thread_fn, flags | IRQF_NO_AUTOEN, name, dev);
 	if (ret)

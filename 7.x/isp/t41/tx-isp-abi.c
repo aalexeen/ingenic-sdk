@@ -1546,11 +1546,26 @@ int private_request_threaded_irq(unsigned int irq, irq_handler_t handler,
 	return ret;
 }
 void private_enable_irq(unsigned int irq) { enable_irq(irq); }
+/*
+ * The firmware masks its interrupts under a spinlock with interrupts off
+ * (tx_vic_disable_irq(), tx_isp_disable_irq(), ivdc_disable_irq()); its
+ * handlers do not take that lock. 4.4.94's disable_irq() spun there until
+ * the hard handler had left and slept only if the interrupt's thread was
+ * running. 7.x's synchronize_irq() starts with irq_work_sync(), which on
+ * MIPS SMP always ends in synchronize_rcu(): every stream stop slept with
+ * the lock held, and a kernel with CONFIG_PREEMPT reports it as "scheduling
+ * while atomic". Do what 4.4 did: mask and wait for the hard handler only.
+ */
 void private_disable_irq(unsigned int irq)
 {
 	if (t41_irq_quiet_take(irq, true))
 		return;
-	disable_irq(irq);
+	if (in_hardirq())
+		disable_irq_nosync(irq);	/* could be this line's own handler */
+	else if (in_atomic() || irqs_disabled())
+		disable_hardirq(irq);
+	else
+		disable_irq(irq);
 }
 void private_free_irq(unsigned int irq, void *dev_id)
 {

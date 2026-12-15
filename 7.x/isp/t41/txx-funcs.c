@@ -94,20 +94,36 @@ unsigned long t41_jiffies_from_44(unsigned long j)
  * corrupting 7.x's heap (4.4 let both pass), and what a module that never
  * ran its teardown left behind is freed when the module exits.
  */
-static DEFINE_XARRAY(t41_allocs);
+/* taken with interrupts off: the firmware allocates under its own irqsave locks */
+static DEFINE_XARRAY_FLAGS(t41_allocs, XA_FLAGS_LOCK_IRQ);
 
 static void *t41_alloc_track(void *p)
 {
-	if (!ZERO_OR_NULL_PTR(p) && xa_err(xa_store(&t41_allocs, (unsigned long)p, p, GFP_ATOMIC)))
+	unsigned long flags;
+	int err;
+
+	if (ZERO_OR_NULL_PTR(p))
+		return p;
+	xa_lock_irqsave(&t41_allocs, flags);
+	/* GFP_ATOMIC: __xa_store() must not drop the lock to wait for memory */
+	err = xa_err(__xa_store(&t41_allocs, (unsigned long)p, p, GFP_ATOMIC));
+	xa_unlock_irqrestore(&t41_allocs, flags);
+	if (err)
 		pr_warn_once("t41-isp: allocation tracking out of memory\n");
 	return p;
 }
 
 bool t41_alloc_untrack(const void *p)
 {
+	unsigned long flags;
+	void *old;
+
 	if (ZERO_OR_NULL_PTR(p))
 		return false;
-	if (xa_erase(&t41_allocs, (unsigned long)p))
+	xa_lock_irqsave(&t41_allocs, flags);
+	old = __xa_erase(&t41_allocs, (unsigned long)p);
+	xa_unlock_irqrestore(&t41_allocs, flags);
+	if (old)
 		return true;
 	pr_warn_once("t41-isp: dropped a free of %p the firmware did not allocate or freed already\n", p);
 	return false;
@@ -130,7 +146,7 @@ static bool t41_cannot_sleep(void)
 static gfp_t t41_gfp_here(gfp_t gfp)
 {
 	if (t41_cannot_sleep())
-		return GFP_ATOMIC | (gfp & (__GFP_ZERO | __GFP_NOWARN));
+		return GFP_ATOMIC | (gfp & (__GFP_ZERO | __GFP_NOWARN | __GFP_DMA));
 	return gfp;
 }
 

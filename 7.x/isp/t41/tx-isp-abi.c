@@ -1712,10 +1712,11 @@ static unsigned int t41_irq_quiet[8];
 
 static bool t41_irq_quiet_take(unsigned int irq, bool take)
 {
+	unsigned long flags;
 	bool found = false;
 	int i;
 
-	spin_lock(&t41_irq_lock);
+	spin_lock_irqsave(&t41_irq_lock, flags);
 	for (i = 0; i < ARRAY_SIZE(t41_irq_quiet); i++) {
 		if (t41_irq_quiet[i] == irq) {
 			found = true;
@@ -1724,22 +1725,23 @@ static bool t41_irq_quiet_take(unsigned int irq, bool take)
 			break;
 		}
 	}
-	spin_unlock(&t41_irq_lock);
+	spin_unlock_irqrestore(&t41_irq_lock, flags);
 	return found;
 }
 
 static void t41_irq_quiet_add(unsigned int irq)
 {
+	unsigned long flags;
 	int i;
 
-	spin_lock(&t41_irq_lock);
+	spin_lock_irqsave(&t41_irq_lock, flags);
 	for (i = 0; i < ARRAY_SIZE(t41_irq_quiet); i++) {
 		if (!t41_irq_quiet[i]) {
 			t41_irq_quiet[i] = irq;
 			break;
 		}
 	}
-	spin_unlock(&t41_irq_lock);
+	spin_unlock_irqrestore(&t41_irq_lock, flags);
 }
 
 /*
@@ -1758,9 +1760,10 @@ static struct {
 
 static void t41_irq_track_set(unsigned int irq, void *dev, bool add)
 {
+	unsigned long flags;
 	int i;
 
-	spin_lock(&t41_irq_lock);
+	spin_lock_irqsave(&t41_irq_lock, flags);
 	for (i = 0; i < T41_IRQ_TRACK; i++) {
 		if (add && !t41_irq_track[i].irq) {
 			t41_irq_track[i].irq = irq;
@@ -1772,7 +1775,7 @@ static void t41_irq_track_set(unsigned int irq, void *dev, bool add)
 			break;
 		}
 	}
-	spin_unlock(&t41_irq_lock);
+	spin_unlock_irqrestore(&t41_irq_lock, flags);
 }
 
 static void t41_irq_track_free_all(void)

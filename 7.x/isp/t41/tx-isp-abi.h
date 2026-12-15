@@ -118,6 +118,7 @@ void t41___iounmap_44(const volatile void __iomem *addr);
 void t41_kfree_44(const void *p);
 bool t41_alloc_untrack(const void *p);
 void t41_alloc_free_all(void);
+void t41_fw_leave(void);
 void t41_free(const void *p);
 void *t41_vmalloc(unsigned long size);
 u32 t41___div64_32(u64 *n, u32 base);
